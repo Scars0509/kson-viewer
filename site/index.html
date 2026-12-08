@@ -1,0 +1,1085 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>KSON 譜面ビューア</title>
+<meta name="description" content="K-Shoot MANIA の KSON 譜面を、奥行きのあるレーンで流して見るビューア。譜面と音源は端末の中だけで読みます。">
+<meta name="theme-color" content="#0b0e14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="KSON View">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" type="image/png" href="icon-192.png">
+<script src="jszip.min.js"></script>
+<style>
+/* Layout: one-screen tool. Header with file / chart controls, the chart highway fills the middle, transport bar at the bottom.
+   The look is the cabinet itself: a dark lane, white BT, orange FX, cyan and magenta lasers. Deliberately single dark theme.
+   3D view (2026-12-09): the lane is drawn in perspective like K-Shoot MANIA, tilting with the lasers and following the chart's camera. */
+:root {
+  --bg: #0b0e14;
+  --panel: #131823;
+  --panel-2: #1a2130;
+  --line: #273246;
+  --fg: #e6ebf3;
+  --muted: #8d99ad;
+  --accent: #39c6ff;      /* laser L cyan, used for interactive UI */
+  --fx: #ff9a2e;          /* FX orange */
+  --bt: #f3f6fb;          /* BT white */
+  --laser-l: #39c6ff;
+  --laser-r: #ff4fa8;
+  --lane: #06080c;
+  --rail: #0d1119;
+  --measure: #5b6b86;
+  --beat: #1b2333;
+  --judge: #ffd166;
+  --warn: #ffb347;
+  --font-display: "Chakra Petch", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", system-ui, sans-serif;
+  --font-body: "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 14px;
+  display: flex; flex-direction: column; overflow: hidden;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-top: max(8px, env(safe-area-inset-top, 0px));
+  padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box; -webkit-text-size-adjust: 100%;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; touch-action: manipulation; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+header.top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-bottom: 8px; }
+.brand { font-family: var(--font-display); font-weight: 600; letter-spacing: 0.06em; font-size: 15px; white-space: nowrap; }
+.brand b { color: var(--accent); font-weight: 600; }
+.btn {
+  border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 7px 12px; min-height: 36px;
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+}
+.btn:hover { background: var(--panel-2); }
+.btn.primary { background: var(--accent); color: #031019; border-color: transparent; font-weight: 600; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn svg { width: 16px; height: 16px; flex: none; }
+.chartbtn { flex: 1 1 200px; min-width: 0; justify-content: space-between; }
+.chartbtn span.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.status { font-size: 12px; color: var(--muted); width: 100%; min-height: 1em; }
+.status.warn { color: var(--warn); }
+
+main { flex: 1; min-height: 0; display: flex; gap: 12px; }
+.stage { position: relative; flex: 1; min-width: 0; min-height: 0; border-radius: 10px; overflow: hidden; background: var(--bg); }
+canvas#cv { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+.readout {
+  position: absolute; left: 8px; top: 8px; font-family: var(--font-mono); font-size: 12px; line-height: 1.5;
+  background: color-mix(in srgb, var(--bg) 78%, transparent); padding: 4px 8px; border-radius: 6px; pointer-events: none;
+  font-variant-numeric: tabular-nums; max-width: calc(100% - 56px);
+}
+.readout span { display: block; }
+.readout .t { font-family: var(--font-display); font-size: 14px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.readout .m { color: var(--judge); font-weight: 500; }
+.sample-tag {
+  position: absolute; right: 44px; top: 8px; font-size: 11px; color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent);
+  padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--bg) 80%, transparent); pointer-events: none;
+}
+
+aside.info { width: 280px; flex: none; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+.info h2 { font-family: var(--font-display); font-size: 17px; margin: 0 0 2px; text-wrap: balance; overflow-wrap: anywhere; }
+.info .artist { color: var(--muted); font-size: 13px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.slot { display: inline-block; font-family: var(--font-display); font-size: 11px; letter-spacing: 0.08em; padding: 2px 8px; border-radius: 4px; font-weight: 600; }
+.slot.s0 { background: #3a7bd5; color: #fff; } .slot.s1 { background: #d6a417; color: #1a1400; }
+.slot.s2 { background: #c8323c; color: #fff; } .slot.s3 { background: #7d4ad6; color: #fff; }
+dl.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 12px 0 0; font-size: 13px; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 14px; font-size: 12px; color: var(--muted); }
+.legend i { display: inline-block; width: 12px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+.path { margin-top: 12px; font-family: var(--font-mono); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.howto { margin-top: 14px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+
+footer.transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 8px; }
+.play { width: 48px; height: 44px; justify-content: center; padding: 0; }
+.play svg { width: 20px; height: 20px; }
+.ctl { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.ctl input[type=range] { width: 110px; accent-color: var(--accent); }
+.ctl output { font-family: var(--font-mono); color: var(--fg); min-width: 3.5em; font-variant-numeric: tabular-nums; }
+.ctl select { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+.adj { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.adj button { background: var(--panel); border: 0; width: 32px; height: 32px; }
+.adj output { padding: 0 8px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { background: var(--panel); border: 0; min-width: 44px; height: 36px; font-family: var(--font-display); font-weight: 600; color: var(--muted); }
+.seg button[aria-pressed="true"] { background: var(--panel-2); color: var(--accent); }
+
+/* chart picker */
+.sheet { position: fixed; inset: 0; z-index: 20; background: color-mix(in srgb, #000 55%, transparent); display: flex; justify-content: center; align-items: flex-end;
+  padding: env(safe-area-inset-top, 0px) max(0px, env(safe-area-inset-right, 0px)) 0 max(0px, env(safe-area-inset-left, 0px)); }
+.sheet .panel { width: min(640px, 100%); max-height: 86%; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 14px 14px 0 0; padding: 14px max(16px, env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); }
+.sheet .head { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+.sheet h3 { font-family: var(--font-display); margin: 0; font-size: 16px; flex: 1; }
+.sheet input[type=search] { width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 16px; }
+.list { overflow: auto; min-height: 0; flex: 1; }
+.grp { font-family: var(--font-mono); font-size: 12px; color: var(--muted); padding: 10px 2px 4px; position: sticky; top: 0; background: var(--panel); }
+.item { width: 100%; text-align: left; display: flex; align-items: center; gap: 8px; background: transparent; border: 0; border-radius: 8px; padding: 9px 8px; }
+.item:hover, .item.cur { background: var(--panel-2); }
+.item .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .meta { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+.empty { color: var(--muted); padding: 16px 4px; }
+
+@media (max-width: 860px) {
+  aside.info { display: none; }
+  aside.info.open { display: block; position: fixed; z-index: 15; left: max(16px, env(safe-area-inset-left, 0px)); right: max(16px, env(safe-area-inset-right, 0px));
+    top: calc(64px + env(safe-area-inset-top, 0px)); width: auto; max-height: 60%; box-shadow: 0 10px 40px #000a; }
+  .ctl input[type=range] { width: 92px; }
+}
+@media (min-width: 861px) { #infoBtn { display: none; } }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">KSON<b>·</b>VIEW</div>
+  <label class="btn primary" for="file">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20h16M12 4v12M7 9l5-5 5 5"/></svg>
+    譜面を開く
+  </label>
+  <input id="file" type="file" multiple hidden>
+  <button class="btn" id="lastBtn" type="button" hidden>前回の譜面</button>
+  <button class="btn chartbtn" id="pickBtn" type="button" aria-label="譜面を選ぶ">
+    <span class="name" id="curName">サンプル譜面</span>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+  </button>
+  <button class="btn" id="infoBtn" type="button" aria-expanded="false">情報</button>
+  <div class="status" id="status" role="status">サンプル（架空の譜面）を表示しています。「譜面を開く」から .kson（音源も一緒に選べます）か、譜面フォルダの .zip を選んでください。</div>
+</header>
+
+<main>
+  <div class="stage" id="stage">
+    <canvas id="cv" aria-label="譜面の表示。上下にドラッグして移動、右端の帯をタップして移動"></canvas>
+    <div class="readout" id="readout"><span class="t" id="roT"></span><span class="m" id="roM">小節 1</span><span id="roS">0:00.0</span></div>
+    <div class="sample-tag" id="sampleTag">サンプル</div>
+  </div>
+  <aside class="info" id="info">
+    <h2 id="iTitle">サンプル譜面</h2>
+    <div class="artist" id="iArtist">架空の曲</div>
+    <span class="slot s2" id="iSlot">EXTENDED</span>
+    <dl class="kv" id="iKv"></dl>
+    <div class="legend">
+      <span><i style="background:var(--bt)"></i>BT</span>
+      <span><i style="background:var(--fx)"></i>FX</span>
+      <span><i style="background:var(--laser-l)"></i>LASER 左</span>
+      <span><i style="background:var(--laser-r)"></i>LASER 右</span>
+    </div>
+    <div class="path" id="iPath"></div>
+    <p class="howto">iPhone では Safari の共有ボタンから「ホーム画面に追加」すると、アプリとして全画面で開けます。一度開けばオフラインでも動きます。読み込んだ譜面と音源はこの端末の中だけに残り、どこにも送られません。</p>
+  </aside>
+</main>
+
+<footer class="transport">
+  <button class="btn" id="homeBtn" type="button" aria-label="最初に戻る">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 5v14M19 5l-9 7 9 7z"/></svg>
+  </button>
+  <button class="btn primary play" id="playBtn" type="button" aria-label="再生">
+    <svg id="playIco" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l14 8-14 8z"/></svg>
+  </button>
+  <div class="seg" role="group" aria-label="表示">
+    <button type="button" id="v3" aria-pressed="true">3D</button><button type="button" id="v2" aria-pressed="false">2D</button>
+  </div>
+  <label class="ctl" for="speed"><span id="speedLab">ハイスピ</span> <input id="speed" type="range" min="300" max="1600" step="25" value="650"><output id="speedOut">650</output></label>
+  <label class="ctl" for="rate">再生 <select id="rate"><option value="1">1.0×</option><option value="0.75">0.75×</option><option value="0.5">0.5×</option></select></label>
+  <div class="ctl">音ずれ
+    <span class="adj"><button type="button" id="adjMinus" aria-label="譜面を 10 ms 早める">−</button><output id="adjOut">0 ms</output><button type="button" id="adjPlus" aria-label="譜面を 10 ms 遅らせる">＋</button></span>
+  </div>
+</footer>
+
+<div class="sheet" id="sheet" hidden>
+  <div class="panel" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <div class="head"><h3 id="sheetTitle">譜面を選ぶ</h3><button class="btn" type="button" id="forgetBtn" hidden>端末に残したファイルを消す</button><button class="btn" type="button" id="sheetClose">閉じる</button></div>
+    <input type="search" id="filter" placeholder="フォルダ名・ファイル名で絞り込み（例: K06、R1C2）">
+    <div class="list" id="list"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+const $ = (id) => document.getElementById(id);
+const SLOTS = ['LIGHT', 'CHALLENGE', 'EXTENDED', 'INFINITE'];
+const AUDIO_RE = /\.(ogg|mp3|wav|m4a|aac|flac|opus)$/i;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('ksonview.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('ksonview.' + k, JSON.stringify(v)); } catch (e) { /* storage unavailable */ } }
+};
+/* files kept on this device only (IndexedDB), so the app can reopen them next time */
+const idb = {
+  run(mode, fn) {
+    return new Promise((res, rej) => {
+      let r; try { r = indexedDB.open('ksonview', 1); } catch (e) { rej(e); return; }
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onerror = () => rej(r.error);
+      r.onsuccess = () => {
+        const db = r.result; let out;
+        try {
+          const tx = db.transaction('kv', mode); const q = fn(tx.objectStore('kv'));
+          if (q) q.onsuccess = () => { out = q.result; };
+          tx.oncomplete = () => { db.close(); res(out); };
+          tx.onerror = tx.onabort = () => { db.close(); rej(tx.error); };
+        } catch (e) { db.close(); rej(e); }
+      };
+    });
+  },
+  get(k) { return this.run('readonly', (st) => st.get(k)); },
+  set(k, v) { return this.run('readwrite', (st) => st.put(v, k)); },
+  del(k) { return this.run('readwrite', (st) => st.delete(k)); }
+};
+
+/* ---------- chart model ---------- */
+function makeTiming(k) {
+  const res = (k.beat && k.beat.resolution) || 240;
+  let bpm = ((k.beat && k.beat.bpm) || [[0, 120]]).map(e => Array.isArray(e) ? [Number(e[0]), Number(e[1])] : [Number(e.y), Number(e.v)]);
+  bpm = bpm.filter(e => isFinite(e[0]) && e[1] > 0).sort((a, b) => a[0] - b[0]);
+  if (!bpm.length) bpm = [[0, 120]];
+  if (bpm[0][0] !== 0) bpm.unshift([0, bpm[0][1]]);
+  const segs = []; let sec = 0;
+  for (let i = 0; i < bpm.length; i++) {
+    segs.push({ y: bpm[i][0], b: bpm[i][1], sec });
+    if (i + 1 < bpm.length) sec += (bpm[i + 1][0] - bpm[i][0]) * 60 / (res * bpm[i][1]);
+  }
+  const segAtY = (y) => { let lo = 0, hi = segs.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (segs[m].y <= y) lo = m; else hi = m - 1; } return segs[lo]; };
+  const segAtT = (t) => { let lo = 0, hi = segs.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (segs[m].sec <= t) lo = m; else hi = m - 1; } return segs[lo]; };
+  return {
+    res, segs,
+    sec(y) { const s = segAtY(y); return s.sec + (y - s.y) * 60 / (res * s.b); },
+    y(t) { const s = segAtT(t); return s.y + (t - s.sec) * res * s.b / 60; },
+    bpmAt(y) { return segAtY(y).b; }
+  };
+}
+
+function notesOf(arr) {
+  return (arr || []).map(lane => (lane || []).map(e => {
+    if (Array.isArray(e)) return { y: Number(e[0]), l: Number(e[1] || 0) };
+    if (e && typeof e === 'object') return { y: Number(e.y), l: Number(e.l || 0) };
+    return { y: Number(e), l: 0 };
+  }).filter(n => isFinite(n.y)).sort((a, b) => a.y - b.y));
+}
+
+function lasersOf(arr) {
+  return (arr || []).map(lane => (lane || []).map(s => {
+    const y0 = Number(Array.isArray(s) ? s[0] : s.y);
+    const raw = (Array.isArray(s) ? s[1] : s.v) || [];
+    const w = Number((Array.isArray(s) ? s[2] : s.w) || 1);
+    const nodes = raw.map(nd => {
+      const ry = Number(Array.isArray(nd) ? nd[0] : nd.ry);
+      const v = Array.isArray(nd) ? nd[1] : nd.v;
+      let v0, v1;
+      if (Array.isArray(v)) { v0 = Number(v[0]); v1 = Number(v[1]); }
+      else if (v && typeof v === 'object') { v0 = Number(v.v); v1 = Number(v.vf ?? v.v); }
+      else { v0 = Number(v); v1 = v0; }
+      return { y: y0 + ry, v0, v1 };
+    }).filter(n => isFinite(n.y) && isFinite(n.v0));
+    return nodes.length ? { y: y0, end: nodes[nodes.length - 1].y, nodes, wide: w > 1 } : null;
+  }).filter(Boolean).sort((a, b) => a.y - b.y));
+}
+
+function measuresOf(k, res, endY) {
+  const ts = ((k.beat && k.beat.time_sig) || [[0, [4, 4]]]).map(e => Array.isArray(e) ? [Number(e[0]), e[1]] : [Number(e.idx), [e.v.n, e.v.d]])
+    .map(([i, v]) => [i, Array.isArray(v) ? [Number(v[0]), Number(v[1])] : [Number(v.n), Number(v.d)]]).sort((a, b) => a[0] - b[0]);
+  const out = []; let y = 0, idx = 0, cur = ts.length && ts[0][0] === 0 ? ts[0][1] : [4, 4], ti = 0;
+  while (y <= endY + res * 8 && idx < 20000) {
+    while (ti < ts.length && ts[ti][0] <= idx) { cur = ts[ti][1]; ti++; }
+    const beatLen = res * 4 / cur[1], len = beatLen * cur[0];
+    out.push({ y, idx, beats: cur[0], beatLen, len });
+    y += len; idx++;
+  }
+  return out;
+}
+
+/* graphs (camera, scroll speed): [y, v], [y, [v, vf]], [y, [v, [a, b]]], [y, [[v, vf], [a, b]]] or {y, v}. Curves are drawn as straight lines. */
+function gpoint(e) {
+  if (Array.isArray(e)) {
+    let v = e[1];
+    if (Array.isArray(v)) { if (Array.isArray(v[0])) v = v[0]; else if (Array.isArray(v[1])) v = [v[0], v[0]]; return { y: Number(e[0]), v: Number(v[0]), vf: Number(v[1]) }; }
+    return { y: Number(e[0]), v: Number(v), vf: Number(v) };
+  }
+  if (e && typeof e === 'object') { const v = e.v; return v && typeof v === 'object' ? { y: Number(e.y), v: Number(v.v), vf: Number(v.vf ?? v.v) } : { y: Number(e.y), v: Number(v), vf: Number(v) }; }
+  return null;
+}
+function parseGraph(a) { return Array.isArray(a) ? a.map(gpoint).filter(p => p && isFinite(p.y) && isFinite(p.v) && isFinite(p.vf)).sort((p, q) => p.y - q.y) : []; }
+function lastAtOrBefore(arr, y, strict) { let lo = 0, hi = arr.length - 1, i = -1; while (lo <= hi) { const m = (lo + hi) >> 1; if (strict ? arr[m].y < y : arr[m].y <= y) { i = m; lo = m + 1; } else hi = m - 1; } return i; }
+function graphAt(pts, y, def) {
+  if (!pts.length || y < pts[0].y) return def;
+  const i = lastAtOrBefore(pts, y, false), p = pts[i], q = pts[i + 1];
+  if (!q || y === p.y) return p.vf;
+  return p.vf + (q.v - p.vf) * (y - p.y) / (q.y - p.y);
+}
+function graphLeft(pts, y, def) {
+  if (!pts.length || y <= pts[0].y) return def;
+  const i = lastAtOrBefore(pts, y, true), p = pts[i], q = pts[i + 1];
+  if (!q) return p.vf;
+  return p.vf + (q.v - p.vf) * (y - p.y) / (q.y - p.y);
+}
+
+/* visual position along the lane: scroll speed changes and stops (negative speeds are treated as 0) */
+function makeVis(k, res, endY) {
+  const b = k.beat || {};
+  const ss = parseGraph(b.scroll_speed);
+  const st = (Array.isArray(b.stop) ? b.stop : []).map(e => Array.isArray(e) ? [Number(e[0]), Number(e[1])] : [Number(e && e.y), Number(e && e.v)]).filter(([y, l]) => isFinite(y) && l > 0);
+  if (!st.length && ss.every(p => p.v === 1 && p.vf === 1)) return { f: (y) => y, inv: (v) => v, plain: true };
+  const pts = new Set([0]); for (const p of ss) if (p.y > 0) pts.add(p.y); for (const [y, l] of st) { if (y > 0) pts.add(y); pts.add(y + l); }
+  const ys = [...pts].sort((a, c) => a - c);
+  const stopped = (y) => st.some(([s, l]) => y >= s && y < s + l);
+  const segs = []; let acc = 0;
+  for (let i = 0; i < ys.length; i++) {
+    const ya = ys[i], yb = i + 1 < ys.length ? ys[i + 1] : Infinity;
+    const on = stopped(isFinite(yb) ? (ya + yb) / 2 : ya + 1) ? 0 : 1;
+    const ra = Math.max(0, graphAt(ss, ya, 1)) * on, rb = isFinite(yb) ? Math.max(0, graphLeft(ss, yb, 1)) * on : ra;
+    segs.push({ y: ya, acc, ra, rb, len: isFinite(yb) ? yb - ya : 0 });
+    if (isFinite(yb)) acc += (ra + rb) / 2 * (yb - ya);
+  }
+  const f = (y) => {
+    if (y <= 0) return y;
+    const s = segs[Math.max(0, lastAtOrBefore(segs, y, false))], dy = y - s.y;
+    return s.len ? s.acc + s.ra * dy + (s.rb - s.ra) / s.len * dy * dy / 2 : s.acc + s.ra * dy;
+  };
+  const inv = (v, upper) => { let lo = -res * 64, hi = endY + res * 64; for (let n = 0; n < 48; n++) { const m = (lo + hi) / 2; if (upper ? f(m) <= v : f(m) < v) lo = m; else hi = m; } return lo; };
+  return { f, inv, plain: false };
+}
+
+/* tilt: "normal" / "bigger" / "biggest" / "keep_*" / "zero" or manual values (1 = 10 degrees) */
+const TILT = { normal: [1, false], bigger: [1.75, false], biggest: [2.5, false], keep_normal: [1, true], keep_bigger: [1.75, true], keep_biggest: [2.5, true], zero: [0, false] };
+function parseTilt(t) {
+  const out = [];
+  if (Array.isArray(t)) {
+    for (const e of t) {
+      if (!Array.isArray(e) || e.length < 2 || !isFinite(Number(e[0]))) continue;
+      const y = Number(e[0]); let v = e[1];
+      if (typeof v === 'string') out.push({ y, auto: TILT[v] || TILT.normal });
+      else if (typeof v === 'number') out.push({ y, man: v, mf: v });
+      else if (Array.isArray(v)) {
+        if (Array.isArray(v[0])) v = v[0]; else if (Array.isArray(v[1])) v = [v[0], v[0]];
+        if (typeof v[1] === 'string') out.push({ y, man: Number(v[0]), mf: null, after: TILT[v[1]] || TILT.normal });
+        else out.push({ y, man: Number(v[0]), mf: Number(v[1]) });
+      }
+    }
+  } else if (t && typeof t === 'object') {   // older KSON: { scale, keep, manual }
+    const sc = parseGraph(t.scale), kp = (Array.isArray(t.keep) ? t.keep : []).map(e => ({ y: Number(e[0]), k: !!e[1] })).sort((a, b) => a.y - b.y);
+    const keepAt = (y) => { const i = lastAtOrBefore(kp, y, false); return i >= 0 ? kp[i].k : false; };
+    const autoAt = (y) => [graphAt(sc, y, 1), keepAt(y)];
+    for (const y of new Set(sc.map(p => p.y).concat(kp.map(p => p.y)))) out.push({ y, auto: autoAt(y) });
+    for (const sec of Array.isArray(t.manual) ? t.manual : []) {
+      const y0 = Number(sec[0]), pts = parseGraph(sec[1]);
+      pts.forEach(p => out.push({ y: y0 + p.y, man: p.v, mf: p.vf }));
+      if (pts.length) out.push({ y: y0 + pts[pts.length - 1].y + 1, auto: autoAt(y0 + pts[pts.length - 1].y + 1) });
+    }
+  }
+  return out.sort((a, b) => a.y - b.y);
+}
+function tiltAt(list, y) {
+  const i = lastAtOrBefore(list, y, false);
+  if (i >= 0 && list[i].man !== undefined && list[i].mf !== null) {
+    const e = list[i], n = list[i + 1];
+    return { manual: n && n.man !== undefined && n.y > e.y ? e.mf + (n.man - e.mf) * (y - e.y) / (n.y - e.y) : e.mf };
+  }
+  for (let j = i; j >= 0; j--) { const e = list[j]; if (e.auto) return { manual: null, scale: e.auto[0], keep: e.auto[1] }; if (e.after) return { manual: null, scale: e.after[0], keep: e.after[1] }; }
+  return { manual: null, scale: 1, keep: false };
+}
+function laserAt(lane, y) {
+  const i = lastAtOrBefore(lane, y, false); if (i < 0) return null;
+  const s = lane[i]; if (y > s.end) return null;
+  const nd = s.nodes; let k = 0; while (k + 1 < nd.length && nd[k + 1].y <= y) k++;
+  const a = nd[k], b = nd[k + 1];
+  const v = !b || b.y <= a.y ? a.v1 : a.v1 + (b.v0 - a.v1) * (y - a.y) / (b.y - a.y);
+  return { v, wide: s.wide, pos: s.wide ? clamp((v - 0.5) * 2 + 0.5, 0, 1) : v };
+}
+
+function buildChart(k, src) {
+  const T = makeTiming(k);
+  const n = k.note || {};
+  const bt = notesOf(n.bt); const fx = notesOf(n.fx); const laser = lasersOf(n.laser);
+  while (bt.length < 4) bt.push([]); while (fx.length < 2) fx.push([]); while (laser.length < 2) laser.push([]);
+  let endY = 0;
+  for (const lane of bt.concat(fx)) for (const x of lane) endY = Math.max(endY, x.y + x.l);
+  for (const lane of laser) for (const s of lane) endY = Math.max(endY, s.end);
+  const measures = measuresOf(k, T.res, endY);
+  const maxLen = (lanes) => lanes.map(l => l.reduce((m, x) => Math.max(m, x.l), 0));
+  // starts per measure (for the strip on the right) and statistics
+  const starts = [];
+  for (const lane of bt.concat(fx)) for (const x of lane) starts.push(x.y);
+  starts.sort((a, b) => a - b);
+  const perMeasure = new Array(measures.length).fill(0);
+  let mi = 0;
+  for (const y of starts) { while (mi + 1 < measures.length && measures[mi + 1].y <= y) mi++; perMeasure[mi]++; }
+  const laserMeasure = new Array(measures.length).fill(0);
+  for (const lane of laser) for (const s of lane) {
+    for (let i = 0; i < measures.length; i++) { const m = measures[i]; if (m.y < s.end && m.y + m.len > s.y) laserMeasure[i] = 1; }
+  }
+  // peak16: button starts in windows of 16 beats stepping 4 beats, per second (the study's local density)
+  let peak16 = 0; const win = 16 * T.res, step = 4 * T.res;
+  if (starts.length) {
+    let a = 0, b = 0;
+    for (let lo = 0; lo <= starts[starts.length - 1]; lo += step) {
+      while (a < starts.length && starts[a] < lo) a++;
+      while (b < starts.length && starts[b] < lo + win) b++;
+      const secs = T.sec(lo + win) - T.sec(lo);
+      if (b > a && secs > 0) peak16 = Math.max(peak16, (b - a) / secs);
+    }
+  }
+  const cnt = (lanes) => { let c = 0, h = 0; for (const l of lanes) for (const x of l) (x.l > 0 ? h++ : c++); return [c, h]; };
+  const [btC, btH] = cnt(bt), [fxC, fxH] = cnt(fx);
+  let slams = 0, secs = 0, wide = 0;
+  for (const lane of laser) for (const s of lane) { secs++; if (s.wide) wide++; for (const nd of s.nodes) if (nd.v1 !== nd.v0) slams++; }
+  const bpms = T.segs.map(s => s.b);
+  // camera (KSON 1: zoom_bottom / zoom_top / zoom_side / rotation_deg; older names zoom / rotation_x / shift_x / rotation_z)
+  const camera = k.camera || {}, body = (camera.cam && camera.cam.body) || {};
+  const G = (a, b) => parseGraph(body[a] !== undefined ? body[a] : body[b]);
+  const cam = { zb: G('zoom_bottom', 'zoom'), zt: G('zoom_top', 'rotation_x'), zs: G('zoom_side', 'shift_x'), rot: G('rotation_deg', 'rotation_z'), cs: G('center_split', 'center_split') };
+  const tilt = parseTilt(camera.tilt);
+  const camNames = [['ズーム', cam.zb], ['奥の上下', cam.zt], ['横移動', cam.zs], ['回転', cam.rot], ['中央の分割', cam.cs], ['傾きの指定', tilt]].filter(([, g]) => g.length).map(([nm]) => nm);
+  // standard BPM for the speed: meta.std_bpm, else the BPM that lasts longest
+  let mainBpm = Number(k.meta && k.meta.std_bpm);
+  if (!(mainBpm > 0)) {
+    const dur = new Map();
+    T.segs.forEach((s, i) => { const y1 = i + 1 < T.segs.length ? T.segs[i + 1].y : Math.max(endY, s.y); dur.set(s.b, (dur.get(s.b) || 0) + Math.max(0, T.sec(y1) - s.sec)); });
+    let bd = -1; for (const [bb, d] of dur) if (d > bd) { bd = d; mainBpm = bb; }
+  }
+  const vis = makeVis(k, T.res, endY);
+  return {
+    k, src, T, bt, fx, laser, measures, endY, btMax: maxLen(bt), fxMax: maxLen(fx), perMeasure, laserMeasure, cam, tilt, vis, mainBpm,
+    camNote: camNames.length ? camNames.join('・') : 'なし',
+    stats: { btC, btH, fxC, fxH, starts: starts.length, secs, slams, wide, peak16, duration: T.sec(endY),
+             bpm: Math.min(...bpms) === Math.max(...bpms) ? String(Math.round(bpms[0] * 100) / 100) : `${Math.min(...bpms)}–${Math.max(...bpms)}` },
+    meta: k.meta || {}, bgm: (k.audio && k.audio.bgm) || {}
+  };
+}
+
+/* ---------- sample chart (fictional, generated here) ---------- */
+function sampleKson() {
+  let s = 20261114; const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  const bt = [[], [], [], []], fx = [[], []], laser = [[], []], M = 960;
+  const stair = [0, 1, 2, 3, 2, 1];
+  for (let m = 1; m < 22; m++) {
+    const b = m * M, phrase = Math.floor(m / 4) % 3;
+    if (phrase === 0) { for (let i = 0; i < 8; i++) bt[(i + m) % 4].push(b + i * 120); }
+    else if (phrase === 1) { for (let i = 0; i < 6; i++) bt[stair[i]].push(b + i * 60); bt[0].push([b + 480, 360]); bt[3].push(b + 720); }
+    else { bt[1].push(b); bt[2].push(b); for (let i = 2; i < 8; i++) if (rnd() < 0.7) bt[Math.floor(rnd() * 4)].push(b + i * 120); }
+    if (m % 2 === 0) { fx[0].push(b + 240); fx[1].push(b + 720); } else if (m % 4 === 1) fx[1].push([b, 480]);
+    if (m % 4 === 1) laser[0].push([b, [[0, 0], [480, 0.6], [960, 0.2], [1440, [0.2, 1.0]]]]);
+    if (m % 4 === 3) laser[1].push([b, [[0, [1, 0.5]], [240, 0.5], [720, 0.9], [960, [0.9, 0.0]]]]);
+    if (m === 19) laser[0].push([b, [[0, 0.5], [480, 0.0], [960, 1.0]], 2]);
+  }
+  bt.forEach(l => l.sort((a, b) => (a[0] ?? a) - (b[0] ?? b)));
+  return { format_version: 1, meta: { title: 'サンプル譜面', artist: '架空の曲（表示の確認用）', chart_author: 'viewer sample', difficulty: 2, level: 17, disp_bpm: '150' },
+           beat: { bpm: [[0, 150]] }, note: { bt, fx, laser }, audio: { bgm: { filename: '', offset: 0 } },
+           camera: { tilt: [[0, 'normal'], [M * 13, 'bigger'], [M * 17, 'normal']],
+                     cam: { body: { zoom_bottom: [[M * 9, 0], [M * 11, 140], [M * 13, 0]], zoom_top: [[M * 15, 0], [M * 16, -90], [M * 17, 0]] } } } };
+}
+
+/* ---------- state ---------- */
+const S = {
+  entries: [],          // {id, path, folder, name, load():Promise<kson>, chart, sample}
+  audio: new Map(),     // key: lower-case path and basename -> {blob():Promise<Blob>}
+  cur: null, curId: null,
+  yNow: 0, ppb: store.get('ppb', 70), hs: store.get('hs', 650), view: store.get('view', '3d'), rate: 1, adj: store.get('adj', 0),
+  playing: false, baseSec: 0, basePerf: 0, audioEl: null, audioURL: null, audioPending: false, lastAT: -1,
+  fling: 0, dirty: true, roll: 0, rollT: 0, keepT: 0, ppp3: 0.3, session: [], saved: null
+};
+$('adjOut').textContent = `${S.adj > 0 ? '+' : ''}${S.adj} ms`;
+
+const basename = (p) => p.split('/').pop();
+const dirname = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
+
+function setStatus(t, warn) { const el = $('status'); el.textContent = t; el.classList.toggle('warn', !!warn); }
+
+/* ---------- loading files ---------- */
+$('file').addEventListener('change', (ev) => {
+  const files = Array.from(ev.target.files || []); ev.target.value = '';
+  if (files.length) loadFiles(files, false);
+});
+async function loadFiles(files, fromSaved) {
+  setStatus('読み込み中…');
+  const before = S.entries.filter(e => !e.sample).length; let bad = 0;
+  for (const f of files) {
+    try {
+      if (/\.zip$/i.test(f.name)) {
+        if (!window.JSZip) { setStatus('zip を開く部品を読み込めませんでした。通信を確認するか、.kson を直接選んでください。', true); continue; }
+        const z = await JSZip.loadAsync(f);
+        z.forEach((rel, ent) => {
+          if (ent.dir) return;
+          if (/\.kson$/i.test(rel)) addEntry(rel, () => ent.async('string').then(JSON.parse));
+          else if (AUDIO_RE.test(rel)) addAudio(rel, () => ent.async('blob'));
+        });
+      } else if (/\.kson$/i.test(f.name) || /\.json$/i.test(f.name)) {
+        addEntry(f.name, () => f.text().then(JSON.parse));
+      } else if (AUDIO_RE.test(f.name) || (f.type || '').startsWith('audio/')) {
+        addAudio(f.name, () => Promise.resolve(f));
+      } else bad++;
+    } catch (e) { bad++; }
+  }
+  const added = S.entries.filter(e => !e.sample).length - before;
+  if (!added && !S.entries.some(e => !e.sample)) {
+    setStatus(bad ? '.kson が見つかりませんでした。KSON 形式の譜面（.kson）か、それを含む .zip を選んでください。' : '音源だけを読み込みました。続けて .kson を選んでください。', !!bad);
+    remember(files, fromSaved);
+    return;
+  }
+  S.entries = S.entries.filter(e => !e.sample);
+  S.entries.sort((a, b) => a.path.localeCompare(b.path, 'ja', { numeric: true }));
+  setStatus(`${S.entries.length.toLocaleString()} 譜面${S.audio.size ? '・音源 ' + countAudio() + ' 個' : ''}を読み込みました${bad ? `（読めないファイル ${bad} 個）` : ''}。`);
+  remember(files, fromSaved);
+  $('lastBtn').hidden = true;
+  if (added) {
+    const first = S.entries.find(e => e.isNew) || S.entries[0];
+    S.entries.forEach(e => { e.isNew = false; });
+    if (added === 1 || !S.cur || S.cur.sampleChart) await openEntry(first.id); else if (S.curId) await openEntry(S.curId);
+    if (added > 1) openSheet();
+  } else if (S.curId) await openEntry(S.curId);   // audio added for the current chart
+}
+function remember(files, fromSaved) {
+  for (const f of files) if (!S.session.some(g => g.name === f.name && g.size === f.size)) S.session.push(f);
+  if (fromSaved) return;
+  const total = S.session.reduce((a, f) => a + (f.size || 0), 0);
+  if (total > 400e6) return;   // too large to keep on the device
+  idb.set('last', S.session.map(f => ({ name: f.name, type: f.type, blob: f }))).then(() => { $('forgetBtn').hidden = false; }).catch(() => {});
+}
+$('lastBtn').addEventListener('click', () => {
+  const list = S.saved || []; if (!list.length) return;
+  const files = list.map(o => { try { return new File([o.blob], o.name, { type: o.type || '' }); } catch (e) { const b = o.blob; b.name = o.name; return b; } });
+  loadFiles(files, true);
+});
+$('forgetBtn').addEventListener('click', () => {
+  idb.del('last').catch(() => {}); S.saved = null; S.session = [];
+  $('forgetBtn').hidden = true; $('lastBtn').hidden = true;
+  setStatus('この端末に残していた譜面と音源を消しました（今開いている譜面はそのまま見られます）。');
+});
+let nextId = 1;
+function addEntry(path, load) {
+  const p = path.replace(/\\/g, '/');
+  if (S.entries.some(e => e.path === p)) return;
+  S.entries.push({ id: nextId++, path: p, folder: basename(dirname(p)) || '（フォルダなし）', name: basename(p).replace(/\.kson$/i, ''), load, chart: null, isNew: true });
+}
+function addAudio(path, blob) {
+  const p = path.replace(/\\/g, '/').toLowerCase();
+  S.audio.set(p, blob); if (!S.audio.has('@' + basename(p))) S.audio.set('@' + basename(p), blob);
+}
+function countAudio() { let n = 0; for (const k of S.audio.keys()) if (!k.startsWith('@')) n++; return n; }
+
+async function openEntry(id) {
+  const e = S.entries.find(x => x.id === id); if (!e) return;
+  stop();
+  try {
+    if (!e.chart) e.chart = buildChart(await e.load(), e);
+  } catch (err) { setStatus(`${e.name} を読めませんでした（KSON として解釈できません）。`, true); return; }
+  S.cur = e.chart; S.curId = id; S.yNow = 0; S.dirty = true; S.roll = 0; S.keepT = 0;
+  $('sampleTag').hidden = true;
+  await attachAudio(e);
+  showInfo(); loop();
+}
+
+async function attachAudio(e) {
+  if (S.audioEl) { S.audioEl.pause(); S.audioEl.removeAttribute('src'); S.audioEl = null; }
+  if (S.audioURL) { URL.revokeObjectURL(S.audioURL); S.audioURL = null; }
+  const fn = (S.cur.bgm.filename || '').toLowerCase(); S.audioNote = '';
+  if (!fn) { S.audioNote = '音源の指定なし'; return; }
+  const dir = dirname(e.path).toLowerCase();
+  const get = S.audio.get((dir ? dir + '/' : '') + fn) || S.audio.get('@' + basename(fn));
+  if (!get) { S.audioNote = `音源なし（${S.cur.bgm.filename} も一緒に選ぶと音が出ます）`; return; }
+  try {
+    let blob = await get();
+    if (!blob.type) blob = new Blob([blob], { type: /\.ogg$/i.test(fn) ? 'audio/ogg' : /\.mp3$/i.test(fn) ? 'audio/mpeg' : '' });
+    S.audioURL = URL.createObjectURL(blob);
+    const a = new Audio(); a.preload = 'auto'; a.src = S.audioURL; a.preservesPitch = true;
+    a.addEventListener('error', () => {
+      S.audioNote = /\.ogg$/i.test(fn) ? 'この端末では .ogg を再生できません（iPhone は iOS 18.4 以降で再生できます）。音なしで表示します' : 'このブラウザではこの音源を再生できません（音なしで表示します）';
+      showInfo(); if (S.audioEl === a) S.audioEl = null;
+    });
+    S.audioEl = a; S.audioNote = S.cur.bgm.filename;
+  } catch (err) { S.audioNote = '音源を読めませんでした'; }
+}
+
+/* ---------- info panel ---------- */
+function fmtTime(t) { const neg = t < 0; t = Math.abs(t); const m = Math.floor(t / 60), s = t - m * 60; return `${neg ? '-' : ''}${m}:${s.toFixed(1).padStart(4, '0')}`; }
+function slotOf(m) { return Number.isInteger(m.difficulty) ? m.difficulty : (m.difficulty && m.difficulty.idx) ?? 3; }
+function showInfo() {
+  const c = S.cur, m = c.meta, st = c.stats;
+  $('curName').textContent = c.src && !c.sampleChart ? `${c.src.folder === '（フォルダなし）' ? (m.title || '') : c.src.folder} / ${c.src.name}` : 'サンプル譜面';
+  $('iTitle').textContent = m.title || '（題名なし）';
+  $('iArtist').textContent = m.artist || '';
+  const d = slotOf(m);
+  const slot = $('iSlot'); slot.textContent = `${SLOTS[d] || 'SLOT ' + d}  Lv${m.level ?? '?'}`; slot.className = `slot s${Math.min(3, Math.max(0, d))}`;
+  const rows = [
+    ['作成', m.chart_author || '—'],
+    ['BPM', st.bpm], ['長さ', fmtTime(st.duration)],
+    ['BT', `${st.btC} + ロング ${st.btH}`], ['FX', `${st.fxC} + ロング ${st.fxH}`],
+    ['押し始め', `${st.starts}（${(st.starts / Math.max(1e-9, st.duration / 60)).toFixed(0)} / 分）`],
+    ['peak16', `${st.peak16.toFixed(2)} / 秒`],
+    ['LASER', `${st.secs} 区間・スラム ${st.slams}${st.wide ? `・広い ${st.wide}` : ''}`],
+    ['カメラ', c.camNote], ['流れ方', c.vis.plain ? '一定' : '速さの変化・停止あり'],
+    ['offset', `${c.bgm.offset ?? 0} ms`],
+    ['音源', S.audioNote || '—']
+  ];
+  $('iKv').innerHTML = '';
+  for (const [k, v] of rows) { const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = v; $('iKv').append(dt, dd); }
+  $('iPath').textContent = c.src && !c.sampleChart ? c.src.path : 'このページで作った架空の譜面です（ズームと傾きの例を入れています）。';
+}
+
+/* ---------- picker ---------- */
+function openSheet() { $('sheet').hidden = false; renderList(); setTimeout(() => $('filter').focus({ preventScroll: true }), 30); }
+function closeSheet() { $('sheet').hidden = true; $('pickBtn').focus(); }
+$('pickBtn').addEventListener('click', openSheet);
+$('sheetClose').addEventListener('click', closeSheet);
+$('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) closeSheet(); });
+$('filter').addEventListener('input', renderList);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('sheet').hidden) closeSheet(); });
+function renderList() {
+  const q = $('filter').value.trim().toLowerCase(), list = $('list'); list.innerHTML = '';
+  const items = S.entries.filter(e => !q || e.path.toLowerCase().includes(q));
+  if (!S.entries.length || S.entries[0].sample) {
+    list.innerHTML = '<div class="empty">まだ譜面を読み込んでいません。「譜面を開く」から .kson（と音源）か .zip を選んでください。</div>'; return;
+  }
+  if (!items.length) { list.innerHTML = '<div class="empty">一致する譜面がありません。</div>'; return; }
+  const frag = document.createDocumentFragment(); let lastDir = null; let shown = 0;
+  for (const e of items) {
+    if (shown >= 1500) { const more = document.createElement('div'); more.className = 'empty'; more.textContent = `ほか ${items.length - shown} 件。絞り込んでください。`; frag.append(more); break; }
+    const dir = dirname(e.path);
+    if (dir !== lastDir) { const g = document.createElement('div'); g.className = 'grp'; g.textContent = dir || '（フォルダなし）'; frag.append(g); lastDir = dir; }
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'item' + (e.id === S.curId ? ' cur' : '');
+    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = e.name;
+    const meta = document.createElement('span'); meta.className = 'meta';
+    meta.textContent = e.chart ? `${SLOTS[e.chart.meta.difficulty] || ''} ${e.chart.stats.starts}` : '';
+    b.append(nm, meta);
+    b.addEventListener('click', async () => { closeSheet(); await openEntry(e.id); });
+    frag.append(b); shown++;
+  }
+  list.append(frag);
+}
+$('infoBtn').addEventListener('click', () => { const open = !$('info').classList.contains('open'); $('info').classList.toggle('open', open); $('infoBtn').setAttribute('aria-expanded', String(open)); });
+
+/* ---------- transport ---------- */
+const offsetSec = () => ((S.cur && Number(S.cur.bgm.offset)) || 0) / 1000 + S.adj / 1000;
+function nowChartSec() { return S.baseSec + (performance.now() - S.basePerf) / 1000 * S.rate; }
+function setPlayIcon() {
+  $('playIco').innerHTML = S.playing ? '<path d="M6 4h4v16H6zM14 4h4v16h-4z"/>' : '<path d="M7 4l14 8-14 8z"/>';
+  $('playBtn').setAttribute('aria-label', S.playing ? '一時停止' : '再生');
+}
+function play() {
+  if (!S.cur) return;
+  if (S.yNow >= S.cur.endY) S.yNow = 0;
+  S.fling = 0; S.playing = true; S.baseSec = S.cur.T.sec(S.yNow); S.basePerf = performance.now(); S.lastAT = -1; S.rollT = 0;
+  const a = S.audioEl;
+  if (a) {
+    a.playbackRate = S.rate;
+    const at = S.baseSec + offsetSec();
+    if (at >= 0) { try { a.currentTime = at; } catch (e) {} a.play().catch(() => {}); S.audioPending = false; }
+    else {   // lead-in before the audio starts: unlock playback inside this tap, start it when the clock reaches 0
+      a.muted = true; a.play().then(() => { a.pause(); a.muted = false; }).catch(() => { a.muted = false; });
+      S.audioPending = true;
+    }
+  }
+  setPlayIcon(); loop();
+}
+function stop() {
+  if (S.playing) { S.yNow = S.cur.T.y(nowChartSec()); }
+  S.playing = false; S.audioPending = false;
+  if (S.audioEl) S.audioEl.pause();
+  setPlayIcon(); S.dirty = true; loop();
+}
+$('playBtn').addEventListener('click', () => (S.playing ? stop() : play()));
+$('homeBtn').addEventListener('click', () => { stop(); S.yNow = 0; S.dirty = true; loop(); });
+function syncSpeed() {
+  const sp = $('speed'), is3 = S.view === '3d';
+  sp.min = is3 ? 300 : 20; sp.max = is3 ? 1600 : 240; sp.step = is3 ? 25 : 5; sp.value = is3 ? S.hs : S.ppb;
+  $('speedLab').textContent = is3 ? 'ハイスピ' : '速さ'; $('speedOut').textContent = is3 ? S.hs : S.ppb;
+  $('v3').setAttribute('aria-pressed', String(is3)); $('v2').setAttribute('aria-pressed', String(!is3));
+}
+$('speed').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  if (S.view === '3d') { S.hs = v; store.set('hs', v); } else { S.ppb = v; store.set('ppb', v); }
+  $('speedOut').textContent = v; S.dirty = true; loop();
+});
+function setView(v) { S.view = v; store.set('view', v); syncSpeed(); S.dirty = true; loop(); }
+$('v3').addEventListener('click', () => setView('3d'));
+$('v2').addEventListener('click', () => setView('2d'));
+$('rate').addEventListener('change', (e) => { const was = S.playing; if (was) stop(); S.rate = Number(e.target.value); if (was) play(); });
+function adjBy(d) { S.adj = Math.max(-500, Math.min(500, S.adj + d)); $('adjOut').textContent = `${S.adj > 0 ? '+' : ''}${S.adj} ms`; store.set('adj', S.adj); if (S.playing) { stop(); play(); } }
+$('adjMinus').addEventListener('click', () => adjBy(-10));
+$('adjPlus').addEventListener('click', () => adjBy(10));
+document.addEventListener('keydown', (e) => {
+  if (!$('sheet').hidden || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.code === 'Space') { if (e.target.tagName === 'BUTTON') return; e.preventDefault(); S.playing ? stop() : play(); }
+  else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    e.preventDefault(); if (S.playing) stop();
+    const m = measureAt(S.yNow); const ms = S.cur.measures;
+    const i = Math.max(0, Math.min(ms.length - 1, ms.indexOf(m) + (e.key === 'ArrowUp' ? 1 : -1)));
+    S.yNow = ms[i].y; S.dirty = true; loop();
+  }
+});
+
+/* ---------- drawing ---------- */
+const cv = $('cv'), ctx = cv.getContext('2d'), stage = $('stage');
+let colors = {};
+function readColors() { const cs = getComputedStyle(document.documentElement); for (const k of ['bg', 'lane', 'rail', 'bt', 'fx', 'laser-l', 'laser-r', 'measure', 'beat', 'judge', 'muted', 'line', 'accent', 'fg']) colors[k] = cs.getPropertyValue('--' + k).trim(); }
+function alpha(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16 & 255},${n >> 8 & 255},${n & 255},${a})`; }
+const STRIP = 30;
+function geom(W) {
+  const left = 30, avail = W - STRIP - left - 8; const trackW = Math.max(160, Math.min(avail, 400));
+  const trackX = left + Math.max(0, (avail - trackW) / 2); const rail = trackW * 0.12; const btW = (trackW - 2 * rail) / 4;
+  return { trackX, trackW, rail, btW, cx: trackX + trackW / 2, span: trackW - rail };
+}
+function measureAt(y) { const ms = S.cur.measures; let lo = 0, hi = ms.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (ms[m].y <= y) lo = m; else hi = m - 1; } return ms[lo]; }
+function lowerBound(arr, y) { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m].y < y) lo = m + 1; else hi = m; } return lo; }
+function sizeCanvas() {
+  const W = stage.clientWidth, H = stage.clientHeight, dpr = Math.min(3, window.devicePixelRatio || 1);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = colors.bg; ctx.fillRect(0, 0, W, H);
+  return [W, H];
+}
+function pxPerPulse() { return S.view === '3d' ? S.ppp3 : S.ppb / S.cur.T.res; }
+function draw() { if (S.view === '3d') draw3d(); else draw2d(); }
+
+// strip on the right: button starts per measure, laser presence; the frame shows the visible range
+function drawStrip(c, W, H, lo, hi) {
+  const ms = c.measures, sx = W - STRIP, maxC = Math.max(1, ...c.perMeasure), res = c.T.res;
+  ctx.fillStyle = colors.rail; ctx.fillRect(sx, 0, STRIP, H);
+  const my = (p) => H - 4 - (p / Math.max(1, c.endY)) * (H - 8);
+  for (let i = 0; i < ms.length; i++) {
+    if (ms[i].y > c.endY) break;
+    const y1 = my(ms[i].y), y2 = my(Math.min(c.endY, ms[i].y + ms[i].len)), h = Math.max(1, y1 - y2);
+    const v = c.perMeasure[i] / maxC; ctx.fillStyle = alpha(colors.bt, 0.25 + 0.6 * v); ctx.fillRect(sx + 4, y2, (STRIP - 12) * v, h - 0.5);
+    if (c.laserMeasure[i]) { ctx.fillStyle = alpha(colors['laser-l'], 0.7); ctx.fillRect(sx + STRIP - 5, y2, 3, h - 0.5); }
+  }
+  const vy1 = my(clamp(lo + res, 0, c.endY)), vy2 = my(clamp(hi - res, 0, c.endY));
+  ctx.strokeStyle = colors.judge; ctx.lineWidth = 1; ctx.strokeRect(sx + 1.5, Math.min(vy1, vy2), STRIP - 3, Math.max(2, Math.abs(vy1 - vy2)));
+}
+function updateReadout(c) {
+  const m = measureAt(Math.max(0, S.yNow)); const beat = Math.floor((S.yNow - m.y) / m.beatLen) + 1;
+  const is3 = S.view === '3d', mt = c.meta;
+  $('roT').hidden = !is3;
+  if (is3) $('roT').textContent = `${mt.title || '（題名なし）'}  ${SLOTS[slotOf(mt)] || ''} Lv${mt.level ?? '?'}`;
+  $('roM').textContent = `小節 ${m.idx + 1} · ${Math.max(1, Math.min(m.beats, beat))} 拍`;
+  $('roS').textContent = `${fmtTime(c.T.sec(S.yNow))} / ${fmtTime(c.stats.duration)}${is3 ? `  BPM ${Math.round(c.T.bpmAt(Math.max(0, S.yNow)) * 10) / 10}` : ''}`;
+}
+
+function draw2d() {
+  const [W, H] = sizeCanvas();
+  const c = S.cur; if (!c) return;
+  const g = geom(W), res = c.T.res, ppp = S.ppb / res, judgeY = Math.round(H * 0.82);
+  const sy = (p) => judgeY - (p - S.yNow) * ppp;
+  const lo = S.yNow - (H - judgeY) / ppp - res, hi = S.yNow + judgeY / ppp + res;
+  // lane
+  ctx.fillStyle = colors.rail; ctx.fillRect(g.trackX, 0, g.trackW, H);
+  ctx.fillStyle = colors.lane; ctx.fillRect(g.trackX + g.rail, 0, g.trackW - 2 * g.rail, H);
+  ctx.strokeStyle = colors.beat; ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) { const x = Math.round(g.trackX + g.rail + i * g.btW) + 0.5; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  // beat and measure lines
+  const ms = c.measures; let mi = Math.max(0, ms.indexOf(measureAt(Math.max(0, lo))));
+  ctx.font = '500 11px ' + getComputedStyle(document.documentElement).getPropertyValue('--font-mono');
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (; mi < ms.length && ms[mi].y <= hi; mi++) {
+    const m = ms[mi];
+    for (let b = 1; b < m.beats; b++) { const y = Math.round(sy(m.y + b * m.beatLen)) + 0.5; ctx.strokeStyle = colors.beat; ctx.beginPath(); ctx.moveTo(g.trackX + g.rail, y); ctx.lineTo(g.trackX + g.trackW - g.rail, y); ctx.stroke(); }
+    const y = Math.round(sy(m.y)) + 0.5; ctx.strokeStyle = colors.measure; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(g.trackX, y); ctx.lineTo(g.trackX + g.trackW, y); ctx.stroke(); ctx.lineWidth = 1;
+    if (g.trackX > 26) { ctx.fillStyle = colors.muted; ctx.fillText(String(m.idx + 1), g.trackX - 6, y); }
+  }
+  const chipH = Math.max(5, Math.min(10, ppp * 30));
+  // holds first (FX under BT)
+  const drawLane = (lanes, maxLen, xOf, wOf, color, isFx) => {
+    lanes.forEach((lane, i) => {
+      const x = xOf(i), w = wOf(i);
+      for (let j = lowerBound(lane, lo - maxLen[i]); j < lane.length && lane[j].y <= hi; j++) {
+        const n = lane[j]; if (n.l <= 0 || n.y + n.l < lo) continue;
+        const y1 = sy(n.y), y2 = sy(n.y + n.l);
+        ctx.fillStyle = alpha(color, isFx ? 0.42 : 0.8);
+        const inset = isFx ? 2 : w * 0.16;
+        ctx.fillRect(x + inset, y2, w - 2 * inset, y1 - y2);
+      }
+    });
+  };
+  const drawChips = (lanes, xOf, wOf, color, h) => {
+    ctx.fillStyle = color;
+    lanes.forEach((lane, i) => {
+      const x = xOf(i), w = wOf(i);
+      for (let j = lowerBound(lane, lo); j < lane.length && lane[j].y <= hi; j++) {
+        const n = lane[j]; if (n.l > 0) continue;
+        const y = sy(n.y); ctx.fillRect(x + 2, y - h, w - 4, h);
+      }
+    });
+  };
+  const fxX = (i) => g.trackX + g.rail + i * 2 * g.btW, fxW = () => 2 * g.btW;
+  const btX = (i) => g.trackX + g.rail + i * g.btW, btW = () => g.btW;
+  drawLane(c.fx, c.fxMax, fxX, fxW, colors.fx, true);
+  drawLane(c.bt, c.btMax, btX, btW, colors.bt, false);
+  drawChips(c.fx, fxX, fxW, colors.fx, chipH + 1);
+  drawChips(c.bt, btX, btW, colors.bt, chipH);
+  // lasers
+  const lw = g.rail * 0.9;
+  const lx = (v, wide) => g.cx + (v - 0.5) * g.span * (wide ? 2 : 1);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W - STRIP, H); ctx.clip();
+  c.laser.forEach((lane, side) => {
+    const col = side === 0 ? colors['laser-l'] : colors['laser-r'];
+    for (const s of lane) {
+      if (s.end < lo || s.y > hi) continue;
+      const nd = s.nodes;
+      ctx.fillStyle = alpha(col, 0.5); ctx.strokeStyle = alpha(col, 0.95); ctx.lineWidth = 1.5;
+      for (let i = 0; i + 1 < nd.length; i++) {
+        const a = nd[i], b = nd[i + 1];
+        if (b.y < lo || a.y > hi) continue;
+        const x1 = lx(a.v1, s.wide), x2 = lx(b.v0, s.wide), y1 = sy(a.y), y2 = sy(b.y);
+        ctx.beginPath(); ctx.moveTo(x1 - lw / 2, y1); ctx.lineTo(x1 + lw / 2, y1); ctx.lineTo(x2 + lw / 2, y2); ctx.lineTo(x2 - lw / 2, y2); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(x1 - lw / 2, y1); ctx.lineTo(x2 - lw / 2, y2); ctx.moveTo(x1 + lw / 2, y1); ctx.lineTo(x2 + lw / 2, y2); ctx.stroke();
+      }
+      for (let i = 0; i < nd.length; i++) {
+        const a = nd[i]; if (a.v1 === a.v0 || a.y < lo || a.y > hi) continue;
+        const x1 = lx(a.v0, s.wide), x2 = lx(a.v1, s.wide), y = sy(a.y), h = Math.max(7, chipH);
+        ctx.fillStyle = alpha(col, 0.9); ctx.fillRect(Math.min(x1, x2) - lw / 2, y - h, Math.abs(x2 - x1) + lw, h);
+        if (i === nd.length - 1) { ctx.fillStyle = alpha(col, 0.5); ctx.fillRect(x2 - lw / 2, y - h - 10, lw, 10); }
+      }
+      // section start marker
+      if (s.y >= lo && s.y <= hi) { const x = lx(nd[0].v0, s.wide); ctx.fillStyle = col; ctx.fillRect(x - lw / 2, sy(s.y) - 2, lw, 3); }
+    }
+  });
+  ctx.restore();
+  // judgment line
+  ctx.fillStyle = colors.judge; ctx.fillRect(g.trackX - 4, judgeY - 1, g.trackW + 8, 2);
+  drawStrip(c, W, H, lo, hi);
+  updateReadout(c);
+}
+
+/* ---------- 3D view ----------
+   World units: the track is 1 wide (x from -0.5 to 0.5; BT area ±0.38, laser rails outside), z runs from the judge line (0)
+   to the far end (LZ). The camera sits behind and above the judge line; the chart's camera values move it, and the lane rolls
+   around the judge line centre with the lasers (auto tilt) or the chart's manual tilt. */
+const LZ = 4.2, ZMIN = -0.2, RAIL = 0.12, BTW = (1 - 2 * RAIL) / 4, BTL = -0.5 + RAIL, LSPAN = 1 - RAIL, LW = 0.05;
+const CAM = { h: 1.25, d: 0.9, th: 40 * Math.PI / 180 };
+const VIS_SEC = 560;   // seconds on the lane at the standard BPM = VIS_SEC / hi-speed
+let fit = null;
+function projector(F, cx, cy, h, d, th, al) {
+  const ct = Math.cos(th), st = Math.sin(th), ca = Math.cos(al), sa = Math.sin(al);
+  return (x, z) => {
+    const vy = z * sa - h, vz = z * ca + d;
+    const zc = Math.max(0.06, -vy * st + vz * ct), yc = vy * ct + vz * st;
+    return [cx + F * x / zc, cy - F * yc / zc];
+  };
+}
+function getFit(W, H) {
+  if (fit && fit.W === W && fit.H === H) return fit;
+  const p = projector(1, 0, 0, CAM.h, CAM.d, CAM.th, 0);
+  const s0 = p(0, 0)[1], sL = p(0, LZ)[1], sM = p(0, ZMIN)[1], half = p(0.5, 0)[0];
+  const top = Math.max(64, H * 0.07), bottom = 8, avail = W - STRIP - 16;
+  const F = Math.min((H - top - bottom) / (sM - sL), avail / 2 / (half * 1.1));
+  const judgeY = H - bottom - F * (sM - s0);
+  fit = { W, H, F, cx: (W - STRIP) / 2, cy: judgeY - F * s0, judgeY, farY: judgeY - F * (s0 - sL) };
+  return fit;
+}
+function visPulses(c) { return c.T.res * c.mainBpm * (VIS_SEC / S.hs) / 60; }
+
+function draw3d() {
+  const [W, H] = sizeCanvas();
+  const c = S.cur; if (!c) return;
+  const fr = getFit(W, H), y0 = S.yNow, visP = visPulses(c);
+  S.ppp3 = (fr.judgeY - fr.farY) / visP;
+  const vNow = c.vis.f(y0), zOf = (y) => (c.vis.f(y) - vNow) / visP * LZ;
+  const loY = c.vis.inv(vNow + ZMIN / LZ * visP, false) - 1, hiY = c.vis.inv(vNow + visP, true) + 1;
+  // camera at the current position
+  const zb = graphAt(c.cam.zb, y0, 0), zt = graphAt(c.cam.zt, y0, 0), zs = graphAt(c.cam.zs, y0, 0), rot = graphAt(c.cam.rot, y0, 0), cs = graphAt(c.cam.cs, y0, 0);
+  const kz = Math.max(0.3, 1 - zb / 600);
+  const P0 = projector(fr.F, fr.cx, fr.cy, CAM.h * kz, CAM.d * kz, CAM.th, zt / 300 * 0.5);
+  const shift = zs / 300 * 0.6, split = cs / 1000 * 0.4;
+  const P = (x, z, sd) => P0(x + shift + (sd === undefined ? Math.sign(x) : sd) * split, z);
+  // tilt: lasers move the lane like K-Shoot MANIA (left laser to the right / right laser to the left = roll clockwise)
+  const tl = tiltAt(c.tilt, y0), L = laserAt(c.laser[0], y0), R = laserAt(c.laser[1], y0);
+  let target;
+  if (tl.manual !== null) target = tl.manual * 10;
+  else {
+    let t = 0; if (L) t -= L.pos; if (R) t += 1 - R.pos; t = clamp(t, -1, 1);
+    if (L || R) S.keepT = t; else t = tl.keep ? S.keepT : 0;
+    target = -t * 10 * tl.scale;
+  }
+  target -= rot;
+  const now = performance.now(), dt = S.rollT ? Math.min(0.1, (now - S.rollT) / 1000) : 0; S.rollT = now;
+  S.roll = S.playing ? S.roll + (target - S.roll) * (1 - Math.exp(-dt * 9)) : target;
+  const fade = (z) => clamp((LZ - z) / (LZ * 0.22), 0, 1);
+  const poly = (pts) => { ctx.beginPath(); pts.forEach(([x, z, sd], i) => { const q = P(x, z, sd); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); }); ctx.closePath(); };
+  const rect = (xa, xb, za, zb2, sd, fill) => { za = Math.max(ZMIN, za); zb2 = Math.min(LZ, zb2); if (zb2 <= za) return; poly([[xa, za, sd], [xb, za, sd], [xb, zb2, sd], [xa, zb2, sd]]); ctx.fillStyle = fill; ctx.fill(); };
+  const seg = (xa, xb, z, style, w) => { const a = P(xa, z), b = P(xb, z); ctx.strokeStyle = style; ctx.lineWidth = w || 1; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); };
+  const rail = (x, style, w) => {   // fades out toward the far end
+    const a = P(x, ZMIN), b = P(x, LZ), g = ctx.createLinearGradient(b[0], b[1], a[0], a[1]);
+    g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.3, style); g.addColorStop(1, style);
+    ctx.strokeStyle = g; ctx.lineWidth = w || 1; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+  };
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, W - STRIP, H); ctx.clip();
+  const pv = P(0, 0, 0);
+  ctx.translate(pv[0], pv[1]); ctx.rotate(S.roll * Math.PI / 180); ctx.translate(-pv[0], -pv[1]);
+  ctx.lineJoin = 'round';
+  // lane
+  const gFar = P(0, LZ, 0)[1], gNear = P(0, ZMIN, 0)[1];
+  let gr = ctx.createLinearGradient(0, gFar, 0, gNear); gr.addColorStop(0, colors.bg); gr.addColorStop(0.3, '#0f1420'); gr.addColorStop(1, '#161d2c');
+  poly([[-0.5, ZMIN, -1], [0.5, ZMIN, 1], [0.5, LZ, 1], [-0.5, LZ, -1]]); ctx.fillStyle = gr; ctx.fill();
+  gr = ctx.createLinearGradient(0, gFar, 0, gNear); gr.addColorStop(0, colors.bg); gr.addColorStop(0.3, colors.lane); gr.addColorStop(1, '#0b0f18');
+  poly([[BTL, ZMIN, -1], [-BTL, ZMIN, 1], [-BTL, LZ, 1], [BTL, LZ, -1]]); ctx.fillStyle = gr; ctx.fill();
+  for (let i = 1; i < 4; i++) rail(BTL + i * BTW, alpha('#3a4a66', i === 2 ? 0.75 : 0.45), 1);
+  rail(BTL, alpha('#6d7f9f', 0.7), 1.2); rail(-BTL, alpha('#6d7f9f', 0.7), 1.2);
+  rail(-0.5, alpha(colors['laser-l'], 0.6), 2); rail(0.5, alpha(colors['laser-r'], 0.6), 2);
+  // beat and measure lines
+  const ms = c.measures;
+  for (let mi = Math.max(0, ms.indexOf(measureAt(Math.max(0, loY)))); mi < ms.length && ms[mi].y <= hiY; mi++) {
+    const m = ms[mi];
+    for (let b = 1; b < m.beats; b++) { const z = zOf(m.y + b * m.beatLen); if (z >= ZMIN && z <= LZ) seg(BTL, -BTL, z, alpha('#3a4a66', 0.5 * fade(z)), 1); }
+    const z = zOf(m.y); if (z >= ZMIN && z <= LZ) seg(-0.5, 0.5, z, alpha('#9fb2d4', 0.8 * fade(z)), 1.6);
+  }
+  const btX = (i) => BTL + i * BTW, fxX = (i) => BTL + i * 2 * BTW, sdB = (i) => (i < 2 ? -1 : 1), sdF = (i) => (i ? 1 : -1);
+  // holds (FX under BT)
+  const holds = (lanes, maxLen, x0, x1, sd, color) => lanes.forEach((lane, i) => {
+    for (let j = lowerBound(lane, loY - maxLen[i]); j < lane.length && lane[j].y <= hiY; j++) {
+      const n = lane[j]; if (n.l <= 0 || n.y + n.l < loY) continue;
+      const za = zOf(n.y), zz = zOf(n.y + n.l); ctx.globalAlpha = fade(Math.max(za, ZMIN));
+      rect(x0(i), x1(i), za, zz, sd(i), color);
+    }
+  });
+  holds(c.fx, c.fxMax, (i) => fxX(i) + 0.012, (i) => fxX(i) + 2 * BTW - 0.012, sdF, alpha(colors.fx, 0.45));
+  holds(c.bt, c.btMax, (i) => btX(i) + BTW * 0.13, (i) => btX(i) + BTW * 0.87, sdB, alpha(colors.bt, 0.8));
+  // chips: the front edge is the timing
+  const chips = (lanes, x0, x1, sd, depth, color, hi) => lanes.forEach((lane, i) => {
+    for (let j = lowerBound(lane, loY - c.T.res); j < lane.length && lane[j].y <= hiY; j++) {
+      const n = lane[j]; if (n.l > 0) continue;
+      const z = zOf(n.y); if (z + depth < ZMIN || z > LZ) continue;
+      ctx.globalAlpha = fade(z);
+      rect(x0(i), x1(i), z, z + depth, sd(i), color); rect(x0(i), x1(i), z, z + depth * 0.32, sd(i), hi);
+    }
+  });
+  chips(c.fx, (i) => fxX(i) + 0.008, (i) => fxX(i) + 2 * BTW - 0.008, sdF, 0.09, colors.fx, '#ffd09a');
+  chips(c.bt, (i) => btX(i) + 0.01, (i) => btX(i) + BTW - 0.01, sdB, 0.075, '#dfe6f2', '#ffffff');
+  // lasers
+  const lxw = (v, wide) => (v - 0.5) * LSPAN * (wide ? 2 : 1);
+  c.laser.forEach((lane, side) => {
+    const col = side ? colors['laser-r'] : colors['laser-l'];
+    for (let si = Math.max(0, lastAtOrBefore(lane, loY, false)); si < lane.length && lane[si].y <= hiY; si++) {
+      const s = lane[si]; if (s.end < loY) continue;
+      const nd = s.nodes;
+      for (let i = 0; i + 1 < nd.length; i++) {
+        const a = nd[i], b = nd[i + 1]; if (b.y < loY || a.y > hiY) continue;
+        let za = zOf(a.y), zz = zOf(b.y), xa = lxw(a.v1, s.wide), xb = lxw(b.v0, s.wide);
+        if (zz <= za) continue;
+        if (za < ZMIN) { xa += (xb - xa) * (ZMIN - za) / (zz - za); za = ZMIN; }
+        if (zz > LZ) { xb = xa + (xb - xa) * (LZ - za) / (zz - za); zz = LZ; }
+        if (zz <= za) continue;
+        ctx.globalAlpha = fade(za);
+        poly([[xa - LW, za], [xa + LW, za], [xb + LW, zz], [xb - LW, zz]]);
+        ctx.fillStyle = alpha(col, 0.5); ctx.fill(); ctx.strokeStyle = alpha(col, 0.95); ctx.lineWidth = 1.2; ctx.stroke();
+      }
+      for (let i = 0; i < nd.length; i++) {   // slams, and the short tail after a final slam
+        const a = nd[i]; if (a.v1 === a.v0 || a.y < loY || a.y > hiY) continue;
+        const z = zOf(a.y), x0 = lxw(a.v0, s.wide), x1 = lxw(a.v1, s.wide); ctx.globalAlpha = fade(z);
+        rect(Math.min(x0, x1) - LW, Math.max(x0, x1) + LW, z, z + 0.065, 0, alpha(col, 0.92));
+        if (i === nd.length - 1) rect(x1 - LW, x1 + LW, z + 0.065, z + 0.3, 0, alpha(col, 0.4));
+      }
+      if (s.y >= loY && s.y <= hiY) { const z = zOf(s.y), x = lxw(nd[0].v0, s.wide); ctx.globalAlpha = fade(z); rect(x - LW, x + LW, z - 0.015, z + 0.025, 0, col); }
+    }
+  });
+  ctx.globalAlpha = 1;
+  // judge line and the laser cursors on it
+  seg(-0.53, 0.53, 0, alpha(colors.judge, 0.25), 9);
+  seg(-0.53, 0.53, 0, colors.judge, 2.5);
+  [L, R].forEach((q, side) => {
+    if (!q) return; const x = lxw(q.v, q.wide);
+    poly([[x, 0.03], [x + 0.065, -0.13], [x - 0.065, -0.13]]); ctx.fillStyle = side ? colors['laser-r'] : colors['laser-l']; ctx.fill();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1; ctx.stroke();
+  });
+  ctx.restore();
+  drawStrip(c, W, H, loY, hiY);
+  updateReadout(c);
+}
+
+let raf = 0;
+function loop() {
+  if (raf) return;
+  raf = requestAnimationFrame(tick);
+}
+function tick() {
+  raf = 0; if (!S.cur) return;
+  let again = false;
+  if (S.playing) {
+    let t = nowChartSec();
+    const a = S.audioEl;
+    if (a) {
+      const at = t + offsetSec();
+      if (S.audioPending && at >= 0) { S.audioPending = false; try { a.currentTime = at; } catch (e) {} a.playbackRate = S.rate; a.play().catch(() => {}); }
+      else if (!S.audioPending && !a.paused && a.currentTime !== S.lastAT) {   // follow the audio clock when it drifts
+        S.lastAT = a.currentTime;
+        if (Math.abs(a.currentTime - at) > 0.12) { S.baseSec = a.currentTime - offsetSec(); S.basePerf = performance.now(); t = S.baseSec; }
+      }
+    }
+    S.yNow = S.cur.T.y(t);
+    if (S.yNow >= S.cur.endY + S.cur.T.res * 4) { stop(); S.yNow = S.cur.endY; }
+    again = S.playing;
+  } else if (Math.abs(S.fling) > 0.02) {
+    S.yNow = clampY(S.yNow + S.fling * 16); S.fling *= 0.92; again = true;
+  }
+  draw(); S.dirty = false;
+  if (again) loop();
+}
+const clampY = (y) => Math.max(-(S.cur ? S.cur.T.res * 4 : 960), Math.min(S.cur ? S.cur.endY : 0, y));
+
+/* ---------- touch / mouse ---------- */
+let drag = null;
+cv.addEventListener('pointerdown', (e) => {
+  if (!S.cur) return;
+  cv.setPointerCapture(e.pointerId);
+  const r = cv.getBoundingClientRect(), x = e.clientX - r.left;
+  if (S.playing) stop();
+  S.fling = 0;
+  if (x >= r.width - STRIP) { drag = { strip: true }; stripJump(e); }
+  else drag = { y: e.clientY, y0: S.yNow, t: performance.now(), hist: [[performance.now(), e.clientY]] };
+});
+cv.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  if (drag.strip) { stripJump(e); return; }
+  S.yNow = clampY(drag.y0 + (e.clientY - drag.y) / pxPerPulse());
+  drag.hist.push([performance.now(), e.clientY]); if (drag.hist.length > 6) drag.hist.shift();
+  loop();
+});
+const endDrag = () => {
+  if (drag && !drag.strip && drag.hist.length > 1) {
+    const [t0, y0] = drag.hist[0], [t1, y1] = drag.hist[drag.hist.length - 1];
+    if (t1 - t0 > 0 && performance.now() - t1 < 80) { S.fling = ((y1 - y0) / (t1 - t0)) / pxPerPulse(); loop(); }
+  }
+  drag = null;
+};
+cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+function stripJump(e) {
+  const r = cv.getBoundingClientRect(), H = r.height, y = e.clientY - r.top;
+  const p = (H - 4 - y) / (H - 8) * S.cur.endY; S.yNow = clampY(p); loop();
+}
+cv.addEventListener('wheel', (e) => { if (!S.cur) return; e.preventDefault(); if (S.playing) stop(); S.yNow = clampY(S.yNow + e.deltaY / pxPerPulse() * 0.6); loop(); }, { passive: false });
+new ResizeObserver(() => loop()).observe(stage);
+
+/* ---------- start with the fictional sample ---------- */
+readColors(); syncSpeed();
+const sample = buildChart(sampleKson(), null); sample.sampleChart = true;
+S.entries = [{ id: 0, sample: true, path: 'sample', folder: '', name: 'サンプル譜面', chart: sample }];
+S.cur = sample; S.curId = 0; S.yNow = 960 * 5 + 240; S.audioNote = '音源なし（架空の譜面）';
+showInfo(); loop();
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => loop());
+idb.get('last').then((list) => {
+  if (!Array.isArray(list) || !list.length) return;
+  S.saved = list; $('forgetBtn').hidden = false;
+  if (!S.entries.some(e => !e.sample)) { $('lastBtn').hidden = false; $('lastBtn').textContent = `前回の譜面（${list.length} ファイル）`; }
+}).catch(() => {});
+// offline: cache the app on the device (service worker), and ask the browser to keep the saved files
+if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* not available */ }
+})();
+</script>
+</body>
+</html>
