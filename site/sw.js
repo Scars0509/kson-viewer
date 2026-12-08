@@ -1,7 +1,7 @@
 /* KSON 譜面ビューア: keeps the app files on the device so it opens offline.
    Files the user picks (charts, audio) never pass through here. Change CACHE when the files change. */
-const CACHE = 'ksonview-20261209a';
-const FILES = ['./', './index.html', './jszip.min.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
+const CACHE = 'ksonview-20261209b';
+const FILES = ['./', './index.html', './jszip.min.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './ogg-vorbis-decoder.min.js'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
 });

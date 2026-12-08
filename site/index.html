@@ -111,7 +111,7 @@ footer.transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap
 .ctl output { font-family: var(--font-mono); color: var(--fg); min-width: 3.5em; font-variant-numeric: tabular-nums; }
 .ctl select { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
 .adj { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.adj button { background: var(--panel); border: 0; width: 32px; height: 32px; }
+.adj button { background: var(--panel); border: 0; width: 40px; height: 36px; touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .adj output { padding: 0 8px; }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .seg button { background: var(--panel); border: 0; min-width: 44px; height: 36px; font-family: var(--font-display); font-weight: 600; color: var(--muted); }
@@ -180,6 +180,7 @@ footer.transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap
     </div>
     <div class="path" id="iPath"></div>
     <p class="howto">iPhone では Safari の共有ボタンから「ホーム画面に追加」すると、アプリとして全画面で開けます。一度開けばオフラインでも動きます。読み込んだ譜面と音源はこの端末の中だけに残り、どこにも送られません。</p>
+    <p class="howto">音ずれ: ＋で譜面が遅く、−で早くなります（1 ms ずつ。押し続けると連続で変わり、再生中もそのまま反映されます）。音源は再生の前に端末の中で展開し、その時計に譜面を合わせて流します。</p>
   </aside>
 </main>
 
@@ -196,7 +197,7 @@ footer.transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap
   <label class="ctl" for="speed"><span id="speedLab">ハイスピ</span> <input id="speed" type="range" min="300" max="1600" step="25" value="650"><output id="speedOut">650</output></label>
   <label class="ctl" for="rate">再生 <select id="rate"><option value="1">1.0×</option><option value="0.75">0.75×</option><option value="0.5">0.5×</option></select></label>
   <div class="ctl">音ずれ
-    <span class="adj"><button type="button" id="adjMinus" aria-label="譜面を 10 ms 早める">−</button><output id="adjOut">0 ms</output><button type="button" id="adjPlus" aria-label="譜面を 10 ms 遅らせる">＋</button></span>
+    <span class="adj"><button type="button" id="adjMinus" aria-label="譜面を 1 ms 早める（押し続けると連続）">−</button><output id="adjOut">0 ms</output><button type="button" id="adjPlus" aria-label="譜面を 1 ms 遅らせる（押し続けると連続）">＋</button></span>
   </div>
 </footer>
 
@@ -586,7 +587,8 @@ async function openEntry(id) {
 async function attachAudio(e) {
   if (S.audioEl) { S.audioEl.pause(); S.audioEl.removeAttribute('src'); S.audioEl = null; }
   if (S.audioURL) { URL.revokeObjectURL(S.audioURL); S.audioURL = null; }
-  const fn = (S.cur.bgm.filename || '').toLowerCase(); S.audioNote = '';
+  stopSource();
+  const fn = (S.cur.bgm.filename || '').toLowerCase(); S.audioNote = ''; S.audioKey = null;
   if (!fn) { S.audioNote = '音源の指定なし'; return; }
   const dir = dirname(e.path).toLowerCase();
   const get = S.audio.get((dir ? dir + '/' : '') + fn) || S.audio.get('@' + basename(fn));
@@ -594,14 +596,78 @@ async function attachAudio(e) {
   try {
     let blob = await get();
     if (!blob.type) blob = new Blob([blob], { type: /\.ogg$/i.test(fn) ? 'audio/ogg' : /\.mp3$/i.test(fn) ? 'audio/mpeg' : '' });
+    const key = (dir ? dir + '/' : '') + fn;
+    S.audioKey = key;
     S.audioURL = URL.createObjectURL(blob);
     const a = new Audio(); a.preload = 'auto'; a.src = S.audioURL; a.preservesPitch = true;
     a.addEventListener('error', () => {
-      S.audioNote = /\.ogg$/i.test(fn) ? 'この端末では .ogg を再生できません（iPhone は iOS 18.4 以降で再生できます）。音なしで表示します' : 'このブラウザではこの音源を再生できません（音なしで表示します）';
-      showInfo(); if (S.audioEl === a) S.audioEl = null;
+      if (S.audioEl === a) S.audioEl = null;
+      if (AE.key === key && AE.state === 'ready') return;   // played through Web Audio instead
+      S.audioNote = /\.ogg$/i.test(fn) ? 'この端末では .ogg を再生できません（音なしで表示します）' : 'このブラウザではこの音源を再生できません（音なしで表示します）';
+      showInfo();
     });
-    S.audioEl = a; S.audioNote = S.cur.bgm.filename;
+    S.audioEl = a; S.audioNote = `${S.cur.bgm.filename}（準備中）`;
+    prepareAudio(blob, key, S.cur.bgm.filename);
   } catch (err) { S.audioNote = '音源を読めませんでした'; }
+}
+
+/* ---------- audio engine ----------
+   The song is decoded once (Web Audio, or Ogg Vorbis in WebAssembly where Safari cannot decode it) and started at an exact
+   audio-clock time; the chart reads the same clock, so the lead-in and the first measure stay in sync. The <audio> element is
+   only a fallback (slowed playback, or when decoding fails). */
+const AE = { ctx: null, buf: null, key: null, state: 'none', decoding: null, src: null, startCtx: 0, at0: 0 };
+const OGG_LIB = 'ogg-vorbis-decoder.min.js';
+try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* not available */ }   // play even with the silent switch on
+function audioCtx() {
+  if (!AE.ctx) { const C = window.AudioContext || window.webkitAudioContext; if (!C) return null; try { AE.ctx = new C({ latencyHint: 'interactive' }); } catch (e) { AE.ctx = new C(); } }
+  return AE.ctx;
+}
+let oggLib = null;
+function loadOggLib() {
+  if (window['ogg-vorbis-decoder']) return Promise.resolve(window['ogg-vorbis-decoder']);
+  if (!oggLib) oggLib = new Promise((res, rej) => {
+    const sc = document.createElement('script'); sc.src = OGG_LIB;
+    sc.onload = () => (window['ogg-vorbis-decoder'] ? res(window['ogg-vorbis-decoder']) : rej(new Error('decoder missing')));
+    sc.onerror = () => { oggLib = null; rej(new Error('decoder not loaded')); };
+    document.head.appendChild(sc);
+  });
+  return oggLib;
+}
+async function decodeBlob(blob, name) {
+  const ctx = audioCtx(); if (!ctx) throw new Error('no Web Audio');
+  const ab = await blob.arrayBuffer(), isOgg = /\.ogg$/i.test(name);
+  if (!(isOgg && store.get('forceWasm', false))) {
+    try { return await new Promise((res, rej) => { const q = ctx.decodeAudioData(ab.slice(0), res, rej); if (q && q.then) q.then(res, rej); }); }
+    catch (e) { if (!isOgg) throw e; }
+  }
+  const lib = await loadOggLib(); let dec = null, out = null;
+  try { dec = new lib.OggVorbisDecoderWebWorker(); await dec.ready; out = await dec.decodeFile(new Uint8Array(ab)); }
+  catch (e) { try { if (dec && dec.terminate) dec.terminate(); } catch (e2) { /* ignore */ } dec = new lib.OggVorbisDecoder(); await dec.ready; out = await dec.decodeFile(new Uint8Array(ab)); }
+  finally { try { if (dec) { const f = dec.free(); if (f && f.catch) f.catch(() => {}); } } catch (e) { /* ignore */ } }
+  if (!out || !out.samplesDecoded) throw new Error('decode failed');
+  const b = ctx.createBuffer(out.channelData.length, out.samplesDecoded, out.sampleRate);
+  out.channelData.forEach((ch, i) => b.copyToChannel(ch.length > out.samplesDecoded ? ch.subarray(0, out.samplesDecoded) : ch, i));
+  return b;
+}
+function prepareAudio(blob, key, name) {
+  if (AE.key === key && AE.state === 'ready') { S.audioNote = name; return; }
+  if (AE.key === key && AE.state === 'decoding') return;
+  AE.key = key; AE.buf = null; AE.state = 'decoding';
+  AE.decoding = decodeBlob(blob, name).then((buf) => {
+    if (AE.key !== key) return;
+    AE.buf = buf; AE.state = 'ready';
+    if (S.audioKey === key) { S.audioNote = name; showInfo(); }
+  }, () => {
+    if (AE.key !== key) return;
+    AE.state = 'failed';
+    if (S.audioKey === key && S.audioEl) { S.audioNote = `${name}（簡易の同期）`; showInfo(); }
+  });
+}
+function stopSource() { if (AE.src) { try { AE.src.stop(); } catch (e) { /* not started */ } try { AE.src.disconnect(); } catch (e) { /* ignore */ } AE.src = null; } }
+function ctxNow() {   // the audio clock at the speaker
+  const c = AE.ctx; let t = c.currentTime - (c.outputLatency || c.baseLatency || 0);
+  if (c.getOutputTimestamp) { const ts = c.getOutputTimestamp(); if (ts && ts.contextTime > 0 && ts.performanceTime > 0) t = ts.contextTime + (performance.now() - ts.performanceTime) / 1000; }
+  return t;
 }
 
 /* ---------- info panel ---------- */
@@ -664,15 +730,51 @@ $('infoBtn').addEventListener('click', () => { const open = !$('info').classList
 
 /* ---------- transport ---------- */
 const offsetSec = () => ((S.cur && Number(S.cur.bgm.offset)) || 0) / 1000 + S.adj / 1000;
-function nowChartSec() { return S.baseSec + (performance.now() - S.basePerf) / 1000 * S.rate; }
+function nowChartSec() {
+  if (S.clock === 'wa') {
+    if (S.waPending || !AE.ctx) return S.waT0;
+    let t = AE.at0 + (ctxNow() - AE.startCtx) - offsetSec();
+    if (t < S.lastWa) t = S.lastWa;   // never step backwards; an offset change toward later just holds the chart briefly
+    S.lastWa = t; return t;
+  }
+  return S.baseSec + (performance.now() - S.basePerf) / 1000 * S.rate;
+}
 function setPlayIcon() {
   $('playIco').innerHTML = S.playing ? '<path d="M6 4h4v16H6zM14 4h4v16h-4z"/>' : '<path d="M7 4l14 8-14 8z"/>';
   $('playBtn').setAttribute('aria-label', S.playing ? '一時停止' : '再生');
 }
 function play() {
-  if (!S.cur) return;
+  if (!S.cur || S.playing) return;
+  if (S.audioKey) { const c = audioCtx(); if (c && c.state !== 'running') c.resume().catch(() => {}); }   // unlock audio inside this tap
+  if (S.audioKey && AE.key === S.audioKey && AE.state === 'decoding' && S.rate === 1) {
+    const prev = $('status').textContent; setStatus('音源を準備中…');
+    S.playing = true; S.waiting = true; setPlayIcon();
+    const resume = () => { if (!S.waiting) return; S.waiting = false; S.playing = false; setStatus(prev); startPlay(); };
+    AE.decoding.then(resume, resume);
+    return;
+  }
+  startPlay();
+}
+function startPlay() {
   if (S.yNow >= S.cur.endY) S.yNow = 0;
-  S.fling = 0; S.playing = true; S.baseSec = S.cur.T.sec(S.yNow); S.basePerf = performance.now(); S.lastAT = -1; S.rollT = 0;
+  const t0 = S.cur.T.sec(S.yNow);
+  S.fling = 0; S.playing = true; S.rollT = 0; S.lastWa = -Infinity;
+  if (S.audioKey && AE.key === S.audioKey && AE.state === 'ready' && S.rate === 1 && audioCtx()) {
+    const ctx = AE.ctx;
+    S.clock = 'wa'; S.waPending = true; S.waT0 = t0;
+    const go = () => {
+      if (!S.playing || S.clock !== 'wa') return;
+      const src = ctx.createBufferSource(); src.buffer = AE.buf; src.connect(ctx.destination);
+      // the chart moves from t0 at once; the audio is scheduled to be heard at the matching position
+      const g0 = ctxNow(), at0 = t0 + offsetSec(), startCtx = ctx.currentTime + 0.05, off = at0 + (startCtx - g0);
+      if (off >= 0) { if (off < AE.buf.duration) src.start(startCtx, off); }
+      else src.start(startCtx - off);   // lead-in: the audio starts exactly when the chart clock reaches it
+      stopSource(); AE.src = src; AE.startCtx = g0; AE.at0 = at0; S.waPending = false; loop();
+    };
+    if (ctx.state === 'running') go(); else ctx.resume().then(go, () => { if (S.clock === 'wa' && S.playing) { S.clock = 'perf'; S.baseSec = t0; S.basePerf = performance.now(); S.waPending = false; } });
+    setPlayIcon(); loop(); return;
+  }
+  S.clock = 'el'; S.baseSec = t0; S.basePerf = performance.now(); S.lastAT = -1;
   const a = S.audioEl;
   if (a) {
     a.playbackRate = S.rate;
@@ -686,11 +788,13 @@ function play() {
   setPlayIcon(); loop();
 }
 function stop() {
-  if (S.playing) { S.yNow = S.cur.T.y(nowChartSec()); }
-  S.playing = false; S.audioPending = false;
+  if (S.playing && !S.waiting) { S.yNow = S.cur.T.y(nowChartSec()); }
+  S.playing = false; S.waiting = false; S.audioPending = false; S.waPending = false; S.clock = null;
+  stopSource();
   if (S.audioEl) S.audioEl.pause();
   setPlayIcon(); S.dirty = true; loop();
 }
+document.addEventListener('visibilitychange', () => { if (document.hidden && S.playing) stop(); });
 $('playBtn').addEventListener('click', () => (S.playing ? stop() : play()));
 $('homeBtn').addEventListener('click', () => { stop(); S.yNow = 0; S.dirty = true; loop(); });
 function syncSpeed() {
@@ -708,9 +812,25 @@ function setView(v) { S.view = v; store.set('view', v); syncSpeed(); S.dirty = t
 $('v3').addEventListener('click', () => setView('3d'));
 $('v2').addEventListener('click', () => setView('2d'));
 $('rate').addEventListener('change', (e) => { const was = S.playing; if (was) stop(); S.rate = Number(e.target.value); if (was) play(); });
-function adjBy(d) { S.adj = Math.max(-500, Math.min(500, S.adj + d)); $('adjOut').textContent = `${S.adj > 0 ? '+' : ''}${S.adj} ms`; store.set('adj', S.adj); if (S.playing) { stop(); play(); } }
-$('adjMinus').addEventListener('click', () => adjBy(-10));
-$('adjPlus').addEventListener('click', () => adjBy(10));
+function adjBy(d) {   // applied while playing: the audio keeps going and the chart moves
+  const v = clamp(S.adj + d, -500, 500), dd = v - S.adj; if (!dd) return;
+  S.adj = v; $('adjOut').textContent = `${S.adj > 0 ? '+' : ''}${S.adj} ms`; store.set('adj', S.adj);
+  if (S.playing && S.clock !== 'wa') S.baseSec -= dd / 1000;
+  S.dirty = true; loop();
+}
+function holdRepeat(btn, d) {   // tap = 1 ms; hold = repeat, faster after a while
+  let timer = null, n = 0;
+  const end = () => { if (timer) clearTimeout(timer); timer = null; };
+  btn.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); end(); n = 0; adjBy(d);
+    const rep = () => { n++; adjBy(n > 15 ? d * 5 : d); timer = setTimeout(rep, n > 15 ? 70 : 100); };
+    timer = setTimeout(rep, 450);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => btn.addEventListener(ev, end));
+  btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); adjBy(d); } });
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+holdRepeat($('adjMinus'), -1); holdRepeat($('adjPlus'), 1);
 document.addEventListener('keydown', (e) => {
   if (!$('sheet').hidden || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   if (e.code === 'Space') { if (e.target.tagName === 'BUTTON') return; e.preventDefault(); S.playing ? stop() : play(); }
@@ -1009,9 +1129,11 @@ function loop() {
 function tick() {
   raf = 0; if (!S.cur) return;
   let again = false;
-  if (S.playing) {
+  if (S.playing && S.waiting) {
+    again = false;   // waiting for the audio to be ready
+  } else if (S.playing) {
     let t = nowChartSec();
-    const a = S.audioEl;
+    const a = S.clock === 'el' ? S.audioEl : null;
     if (a) {
       const at = t + offsetSec();
       if (S.audioPending && at >= 0) { S.audioPending = false; try { a.currentTime = at; } catch (e) {} a.playbackRate = S.rate; a.play().catch(() => {}); }
@@ -1076,6 +1198,7 @@ idb.get('last').then((list) => {
   S.saved = list; $('forgetBtn').hidden = false;
   if (!S.entries.some(e => !e.sample)) { $('lastBtn').hidden = false; $('lastBtn').textContent = `前回の譜面（${list.length} ファイル）`; }
 }).catch(() => {});
+if (store.get('debug', false)) window.__ksv = { now: () => nowChartSec(), AE, S };   // test hook (off unless set in this browser)
 // offline: cache the app on the device (service worker), and ask the browser to keep the saved files
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* not available */ }
